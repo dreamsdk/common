@@ -517,7 +517,9 @@ function TDefaultRepository.IsRepositoryAvailable(const Url: string): Boolean;
           if (ProcessExitCode = 0) then
             Result := IsInString(GIT_VALID_KEYWORD, Buffer);
         HostsStatusFile.WriteBool('Status', Host, Result);
-      end;
+      end
+      else
+        Result := (HostReachableStatus = hrsReachable);
     finally
       HostsStatusFile.Free;
     end;
