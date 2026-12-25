@@ -9,7 +9,8 @@ uses
 
 type
   TLibraryLanguageKind = (llkAll, llkC, llkCPP);
-  TOverridenInformationKind = (oikLibrary, oikInclude, oikIncludeDirectory);
+  TOverridenInformationKind = (oikLibrary, oikInclude, oikIncludeDirectory,
+    oikRecipeInclude, oikRecipeIncludeDirectory);
   TKallistiPortHostTool = (phtCMake, phtRuby, phtPython);
   TKallistiPortHostTools = set of TKallistiPortHostTool;
 
@@ -21,6 +22,7 @@ type
     fIncludeDirectory: TFileName;
     fOwner: TKallistiPortManager;
     fUsableWithinIDE: Boolean;
+    fRecipe: Boolean;
     fRequiredHostTools: TKallistiPortHostTools;
     fVirtualAddon: Boolean;
     fListIndex: Integer;
@@ -43,11 +45,12 @@ type
     function GetEnvironment: TDreamcastSoftwareDevelopmentEnvironment;
     function GetLibraries: string;
     function GetMissingHostTools: TKallistiPortHostTools;
+    function GetRecipeStampAge(const VersionMask: string): Int64;
     function IsPortInstalled: Boolean;
     function DeleteInstallPortDirectoryIfNeeded: Boolean;
   protected
     procedure DetectUsability;
-    function DoInstallOrUpdate: string;
+    function DoInstallOrUpdate(const Rebuild: Boolean): string;
     function ExecuteShellCommand(const CommandLine: string): string;
     function IsShellCommandOK(const SuccessTag, BufferOutput: string): Boolean;
     property Environment: TDreamcastSoftwareDevelopmentEnvironment
@@ -112,6 +115,8 @@ type
     function GetRepositoryReady: Boolean;
     function GetRepositoryVersion: string;
     function GetUtilityDirectory: TFileName;
+    procedure InitializeRecipeOverrides;
+    function IsRecipeRepository: Boolean;
     procedure ProcessPort(const PortDirectoryBaseName: TFileName);
     procedure ProcessPortsDependencies;
     procedure ProcessPortsWithoutDependencies;
@@ -173,6 +178,7 @@ uses
   FileUtil,
   FPJson,
   FSTools,
+  RefBase,
   StrTools,
   Version;
 
@@ -184,6 +190,16 @@ const
   KALLISTI_PORTS_ALL_CLEAN = KALLISTI_PORTS_UTILS_DIRECTORY + 'clean-all.sh';
   KALLISTI_PORTS_ALL_UNINSTALL = KALLISTI_PORTS_UTILS_DIRECTORY + 'uninstall-all.sh';
   KALLISTI_PORTS_RESET = DREAMSDK_MSYS_INSTALL_HELPERS_DIRECTORY + 'kos-ports-reset';
+
+  // Since December 2026, KallistiOS Ports are described by a "recipe.mk" file
+  // instead of a "Makefile". There is a single Makefile, in the root directory.
+  KALLISTI_PORTS_MAKEFILE = 'Makefile';
+  KALLISTI_PORTS_RECIPE = 'recipe.mk';
+  KALLISTI_PORTS_RECIPE_BUILD_MASK = 'build-*';
+  KALLISTI_PORTS_RECIPE_INSTALLED_STAMP = '.stamp_installed';
+  KALLISTI_PORTS_RECIPE_VERSION_OVERRIDE = 'version_override.mk';
+  KALLISTI_PORTS_RECIPE_OVERRIDES = DREAMSDK_MSYS_INSTALL_HELPERS_DIRECTORY + 'kos-ports-overrides.mk';
+  KALLISTI_PORTS_RECIPE_UNINSTALL = DREAMSDK_MSYS_INSTALL_HELPERS_DIRECTORY + 'kos-ports-uninstall.mk';
 
   PROCESS_DEPENDENCIES_MAX_DEPTH = 128;
   PROCESS_DEPENDENCIES_CIRCULAR_REFERENCE_ERROR = '#CIRCULAR_REFERENCE_ERROR#';
@@ -217,12 +233,135 @@ begin
     Result := [phtPython];
 end;
 
+// Load all the variables declared in a "recipe.mk" file, as "Name=Value" items
+procedure LoadRecipe(const FileName: TFileName; Variables: TStringList);
+var
+  Buffer: TStringList;
+  i, Position: Integer;
+  Line, VariableName, VariableValue: string;
+  AssignmentKind: Char;
+
+begin
+  Variables.Clear;
+  Buffer := TStringList.Create;
+  try
+    Buffer.LoadFromFile(FileName);
+    i := 0;
+    while i < Buffer.Count do
+    begin
+      Line := Trim(StringReplace(Buffer[i], #9, WhiteSpaceStr, [rfReplaceAll]));
+      Inc(i);
+
+      // Handle multilines ('\')
+      while EndsWith('\', Line) do
+      begin
+        Line := TrimRight(Copy(Line, 1, Length(Line) - 1));
+        if i < Buffer.Count then
+        begin
+          Line := Line + WhiteSpaceStr
+            + Trim(StringReplace(Buffer[i], #9, WhiteSpaceStr, [rfReplaceAll]));
+          Inc(i);
+        end;
+      end;
+
+      // Remove comments
+      Position := Pos('#', Line);
+      if Position > 0 then
+        Line := TrimRight(Copy(Line, 1, Position - 1));
+
+      Position := Pos('=', Line);
+      if Position > 1 then
+      begin
+        VariableName := Trim(Copy(Line, 1, Position - 1));
+        VariableValue := Trim(Copy(Line, Position + 1, Length(Line)));
+
+        // Handle the "+=", "?=", ":=" and "::=" operators
+        AssignmentKind := Line[Position - 1];
+        while (VariableName <> EmptyStr)
+          and (VariableName[Length(VariableName)] in ['+', '?', ':']) do
+            VariableName := TrimRight(Copy(VariableName, 1, Length(VariableName) - 1));
+
+        case AssignmentKind of
+          '+':
+            VariableValue := Trim(Variables.Values[VariableName]
+              + WhiteSpaceStr + VariableValue);
+          '?':
+            if Variables.IndexOfName(VariableName) <> -1 then
+              VariableValue := Variables.Values[VariableName];
+        end;
+
+        if VariableName <> EmptyStr then
+          Variables.Values[VariableName] := VariableValue;
+      end;
+    end;
+  finally
+    Buffer.Free;
+  end;
+end;
+
+// Read a variable of a "recipe.mk" file, expanding the references to the other
+// variables of this file (e.g. "${libpng_PORTVERSION}")
+function GetRecipeValue(Variables: TStringList; const VariableName: string): string;
+const
+  MAX_DEPTH = 8;
+
+var
+  Depth, i: Integer;
+  Name, Value, PreviousResult: string;
+
+begin
+  Result := Variables.Values[VariableName];
+  Depth := 0;
+  repeat
+    PreviousResult := Result;
+    if Pos('$', Result) > 0 then
+      for i := 0 to Variables.Count - 1 do
+      begin
+        Variables.GetNameValue(i, Name, Value);
+        Result := StringReplace(Result, '${' + Name + '}', Value, [rfReplaceAll]);
+        Result := StringReplace(Result, '$(' + Name + ')', Value, [rfReplaceAll]);
+      end;
+    Inc(Depth);
+  until (Result = PreviousResult) or (Depth >= MAX_DEPTH);
+end;
+
 { TKallistiPortItem }
 
 function TKallistiPortItem.IsPortInstalled: Boolean;
 begin
-  Result := FileExists(fSourceDirectory + '..\lib\.kos-ports\' + Name)
-    or fVirtualAddon;
+  if fVirtualAddon then
+    Result := True
+  else if fRecipe then
+    // The libraries are installed in the KallistiOS sysroot
+    Result := (GetRecipeStampAge(AllFilesMask) <> -1)
+      and DirectoryExists(Environment.FileSystem.Kallisti.KallistiDirectory + 'sysroot')
+  else
+    Result := FileExists(fSourceDirectory + '..\lib\.kos-ports\' + Name);
+end;
+
+// Return the date of the most recent "installed" stamp, or -1 if there is none.
+// The stamps are: <port>/build-<arch>/<version>/.stamp_installed
+function TKallistiPortItem.GetRecipeStampAge(const VersionMask: string): Int64;
+var
+  BuildSearch, VersionSearch: TSearchRec;
+  BuildDirectory: TFileName;
+  StampAge: Int64;
+
+begin
+  Result := -1;
+  if FindFirst(fSourceDirectory + KALLISTI_PORTS_RECIPE_BUILD_MASK, faDirectory, BuildSearch) = 0 then
+    repeat
+      BuildDirectory := fSourceDirectory + BuildSearch.Name + DirectorySeparator;
+      if FindFirst(BuildDirectory + VersionMask, faDirectory, VersionSearch) = 0 then
+        repeat
+          StampAge := FileAge(BuildDirectory + VersionSearch.Name
+            + DirectorySeparator + KALLISTI_PORTS_RECIPE_INSTALLED_STAMP);
+          if StampAge > Result then
+            Result := StampAge;
+        until FindNext(VersionSearch) <> 0;
+      FindClose(VersionSearch);
+    until FindNext(BuildSearch) <> 0;
+  FindClose(BuildSearch);
 end;
 
 function TKallistiPortItem.DeleteInstallPortDirectoryIfNeeded: Boolean;
@@ -231,6 +370,10 @@ var
 
 begin
   Result := True; // By default, everything is OK
+
+  // The sysroot include directories may be shared between several ports
+  if fRecipe then
+    Exit;
 
   // Clean-up the kos-ports/lib/<lib> directory if needed
   if not IsEmpty(InstallDirectory) and DirectoryExists(InstallDirectory) then
@@ -249,7 +392,10 @@ begin
     and (not IsEmpty(Libraries)) and (not IsEmpty(LibraryWeights));
 end;
 
-function TKallistiPortItem.DoInstallOrUpdate: string;
+function TKallistiPortItem.DoInstallOrUpdate(const Rebuild: Boolean): string;
+const
+  RECIPE_TARGET_PREFIX: array[Boolean] of string = ('', 'rebuild-');
+
 var
   InstallExtraParameters: string;
 
@@ -257,13 +403,28 @@ begin
   fOwner.InitializeEnvironment;
   InstallExtraParameters := fOwner.fKallistiLibraryInformation
     .ReadString('Install', fName, EmptyStr);
-  Result := ExecuteShellCommand(Format('make install %s', [InstallExtraParameters]));
-  ExecuteShellCommand('make clean');
+  if fRecipe then
+    // Don't clean after the build: this would mark the port as not installed.
+    // The message is the same as the one displayed by the previous build system.
+    Result := ExecuteShellCommand(Format(
+      'make %s%s %s && echo "Marking %1:s %3:s as installed."', [
+        RECIPE_TARGET_PREFIX[Rebuild], fName, InstallExtraParameters, fVersion]))
+  else
+  begin
+    Result := ExecuteShellCommand(Format('make install %s', [InstallExtraParameters]));
+    ExecuteShellCommand('make clean');
+  end;
 end;
 
 function TKallistiPortItem.ExecuteShellCommand(const CommandLine: string): string;
+var
+  WorkingDirectory: TFileName;
+
 begin
-  Result := Environment.ExecuteShellCommand(CommandLine, SourceDirectory);
+  WorkingDirectory := SourceDirectory;
+  if fRecipe then
+    WorkingDirectory := Environment.FileSystem.Kallisti.KallistiPortsDirectory;
+  Result := Environment.ExecuteShellCommand(CommandLine, WorkingDirectory);
 end;
 
 function TKallistiPortItem.IsShellCommandOK(const SuccessTag,
@@ -325,8 +486,9 @@ var
 begin
   DeleteInstallPortDirectoryIfNeeded;
   SuccessTag := Format(SUCCESS_TAG, [Name, Version]);
-  BufferOutput := DoInstallOrUpdate;
-  Result := IsShellCommandOK(SuccessTag, BufferOutput);
+  BufferOutput := DoInstallOrUpdate(True);
+  Result := IsShellCommandOK(SuccessTag, BufferOutput)
+    and ((not fRecipe) or IsPortInstalled);
 end;
 
 function TKallistiPortItem.Uninstall(var BufferOutput: string): Boolean;
@@ -338,7 +500,11 @@ var
 
 begin
   SuccessTag := Format(SUCCESS_TAG, [Name]);
-  BufferOutput := ExecuteShellCommand('make uninstall');
+  if fRecipe then
+    BufferOutput := ExecuteShellCommand(Format('make -f %s -f %s uninstall-%s', [
+      KALLISTI_PORTS_MAKEFILE, KALLISTI_PORTS_RECIPE_UNINSTALL, Name]))
+  else
+    BufferOutput := ExecuteShellCommand('make uninstall');
   Result := IsShellCommandOK(SuccessTag, BufferOutput);
   DeleteInstallPortDirectoryIfNeeded;
 end;
@@ -351,16 +517,26 @@ const
 var
   SuccessTag,
   UselessTag: string;
+  PreviousStampAge: Int64;
 
 begin
   Result := uosUndefined;
+  PreviousStampAge := -1;
+  if fRecipe then
+    PreviousStampAge := GetRecipeStampAge(Version);
 
   SuccessTag := Format(SUCCESS_TAG, [Name, Version]);
   UselessTag := Format(USELESS_TAG, [Name]);
 
-  BufferOutput := DoInstallOrUpdate;
-  if IsShellCommandOK(SuccessTag, BufferOutput) then
-    Result := uosUpdateSuccess
+  BufferOutput := DoInstallOrUpdate(False);
+  if IsShellCommandOK(SuccessTag, BufferOutput)
+    and ((not fRecipe) or (GetRecipeStampAge(Version) <> -1)) then
+  begin
+    Result := uosUpdateSuccess;
+    // If the stamp is unchanged then there was nothing to do
+    if (PreviousStampAge <> -1) and (PreviousStampAge = GetRecipeStampAge(Version)) then
+      Result := uosUpdateUseless;
+  end
   else
     if IsShellCommandOK(UselessTag, BufferOutput) then
       Result := uosUpdateUseless
@@ -496,14 +672,45 @@ begin
   Result := Environment.FileSystem.Kallisti.KallistiPortsDirectory + 'utils\';
 end;
 
-procedure TKallistiPortManager.ProcessPort(const PortDirectoryBaseName: TFileName);
-const
-  MAKEFILE_FILE_NAME = 'Makefile';
+function TKallistiPortManager.IsRecipeRepository: Boolean;
+begin
+  with Environment.FileSystem.Kallisti do
+    Result := FileExists(KallistiPortsDirectory + KALLISTI_PORTS_MAKEFILE)
+      and not DirectoryExists(UtilityDirectory);
+end;
 
+// Some recipes need adjustments on Windows. They are included from the
+// "version_override.mk" file, which is ignored by Git (so "git pull" still works)
+// but may be updated or removed by the kos-ports Makefile.
+procedure TKallistiPortManager.InitializeRecipeOverrides;
 var
-  MakefileContent: TStringList;
+  FileName: TFileName;
+  Buffer: TStringList;
+
+begin
+  FileName := Environment.FileSystem.Kallisti.KallistiPortsDirectory
+    + KALLISTI_PORTS_RECIPE_VERSION_OVERRIDE;
+  Buffer := TStringList.Create;
+  try
+    if FileExists(FileName) then
+      Buffer.LoadFromFile(FileName);
+    if not IsInString(KALLISTI_PORTS_RECIPE_OVERRIDES, Buffer.Text) then
+    begin
+      Buffer.LineBreak := #10;
+      Buffer.Insert(0, '-include ' + KALLISTI_PORTS_RECIPE_OVERRIDES);
+      Buffer.SaveToFile(FileName);
+    end;
+  finally
+    Buffer.Free;
+  end;
+end;
+
+procedure TKallistiPortManager.ProcessPort(const PortDirectoryBaseName: TFileName);
+var
+  MakefileContent, RecipeVariables: TStringList;
+  IsRecipe: Boolean;
   PortName, MakefileContentText, ExtractedURL: string;
-  PortDirectory, Makefile, PortDescriptionFileName: TFileName;
+  PortDirectory, Makefile, Recipe, PortDescriptionFileName: TFileName;
   AddonIndex: Integer;
 
   function GetPackageString(const Key: string): string;
@@ -513,6 +720,10 @@ var
     Buffer: TStringList;
 
   begin
+    // In a recipe, all variables are prefixed by the port name
+    if IsRecipe then
+      Exit(GetRecipeValue(RecipeVariables, PortName + '_' + Key));
+
     Result := EmptyStr;
     S := Right(Key, MakefileContentText);
     if S <> EmptyStr then
@@ -587,6 +798,10 @@ var
 
   function GetInstallDirectory: TFileName;
   begin
+    if IsRecipe then
+      Exit(Environment.FileSystem.Kallisti.KallistiDirectory
+        + 'sysroot\dreamcast\include\' + GetPackageString('HDR_INSTDIR'));
+
     Result := GetPackageString('HDR_INSTDIR');
     if IsEmpty(Result) then
       Result := GetPackageString('HDR_COMDIR');
@@ -597,12 +812,53 @@ var
     Result := PortDirectory + '..\include\' + Result;
   end;
 
+  // With recipes, the headers are directly copied in <sysroot>/include/<HDR_INSTDIR>
+  function GetRecipeIncludes: string;
+  var
+    Headers: TStringList;
+    IncludeDirectory: string;
+    i: Integer;
+
+  begin
+    // Most of the CMake and Autotools ports define their own layout
+    Result := GenerateIncludeHeader(GetOverridenInformation(oikRecipeInclude, PortName),
+      EmptyStr, True);
+    if not IsEmpty(Result) then
+      Exit;
+
+    IncludeDirectory := GetPackageString('HDR_INSTDIR');
+    Headers := TStringList.Create;
+    try
+      StringToStringList(SuppressUselessWhiteSpaces(GetPackageString('INSTALLED_HDRS')),
+        WhiteSpaceStr, Headers);
+      if Headers.Count > 0 then
+      begin
+        for i := 0 to Headers.Count - 1 do
+          Headers[i] := ExtractFileName(Headers[i]);
+        if not IsEmpty(IncludeDirectory) then
+          IncludeDirectory := IncludeDirectory + '/';
+        Result := GenerateIncludeHeader(StringListToString(Headers, WhiteSpaceStr),
+          IncludeDirectory, False);
+      end
+      else if not IsEmpty(IncludeDirectory) then
+        Result := GenerateIncludeHeader(GetOverridenInformation(oikInclude, PortName),
+          EmptyStr, True);
+      // In the other cases, the layout is unknown: the overriden includes made for
+      // the Makefile format can't be used
+    finally
+      Headers.Free;
+    end;
+  end;
+
   function GetPackageIncludes: string;
   var
     IncludeDirectory, IncludeFiles: string;
     IsOverriden: Boolean;
 
   begin
+    if IsRecipe then
+      Exit(GetRecipeIncludes);
+
     Result := EmptyStr;
 
     IncludeDirectory := EmptyStr;
@@ -636,7 +892,19 @@ var
   end;
 
   function GetPackageIncludeDirectory: TFileName;
+  const
+    // The IDE wizards expect a directory relative to kos-ports/include
+    SYSROOT_INCLUDE_DIRECTORY = '../../kos/sysroot/dreamcast/include/';
+
   begin
+    if IsRecipe then
+    begin
+      Result := GetOverridenInformation(oikRecipeIncludeDirectory, PortName);
+      if not IsEmpty(Result) then
+        Result := SYSROOT_INCLUDE_DIRECTORY + Result;
+      Exit;
+    end;
+
     Result := GetOverridenInformation(oikIncludeDirectory, PortName);
     if SameText(Result, EmptyStr) then
       Result := GetPackageString('HDR_FULLDIR');
@@ -663,8 +931,8 @@ var
         StringToStringList(SuppressUselessWhiteSpaces(Result), WhiteSpaceStr, Targets);
         for i := 0 to Targets.Count - 1 do
         begin
-          // "libGL.a" => "GL"
-          LibraryName := ChangeFileExt(Trim(Targets[i]), EmptyStr);
+          // "libGL.a" => "GL", "src/libraylib.a" => "raylib"
+          LibraryName := ChangeFileExt(ExtractFileName(Trim(Targets[i])), EmptyStr);
           if StartsWith('lib', LibraryName) then
             LibraryName := Copy(LibraryName, 4, Length(LibraryName));
           Targets[i] := LibraryName;
@@ -705,20 +973,32 @@ var
 begin
   PortDirectory := IncludeTrailingPathDelimiter(
     Environment.FileSystem.Kallisti.KallistiPortsDirectory + PortDirectoryBaseName);
-  Makefile := PortDirectory + MAKEFILE_FILE_NAME;
-  if FileExists(Makefile) then
+  Makefile := PortDirectory + KALLISTI_PORTS_MAKEFILE;
+  Recipe := PortDirectory + KALLISTI_PORTS_RECIPE;
+  IsRecipe := FileExists(Recipe);
+  if IsRecipe or FileExists(Makefile) then
   begin
     // Normal KallistiOS Port
     MakefileContent := TStringList.Create;
+    RecipeVariables := TStringList.Create;
     try
-      MakefileContent.LoadFromFile(Makefile);
-      MakefileContentText := SanitizeMakefileContent(MakefileContent.Text);
+      if IsRecipe then
+      begin
+        LoadRecipe(Recipe, RecipeVariables);
+        PortName := PortDirectoryBaseName; // there is no PORTNAME in recipes
+      end
+      else
+      begin
+        MakefileContent.LoadFromFile(Makefile);
+        MakefileContentText := SanitizeMakefileContent(MakefileContent.Text);
+        PortName := GetPackageString('PORTNAME');
+      end;
 
       ExtractedURL := EmptyStr;
-      PortName := GetPackageString('PORTNAME');
 
       with Add do
       begin
+        fRecipe := IsRecipe;
         fSourceDirectory := PortDirectory;
         fName := PortName;
         fVersion := GetPackageString('PORTVERSION');
@@ -746,6 +1026,7 @@ begin
 
       Inc(fOnlyVisibleListCount);
     finally
+      RecipeVariables.Free;
       MakefileContent.Free;
     end;
   end
@@ -753,6 +1034,9 @@ begin
   begin
     // KallistiOS Addon
     AddonIndex := GetAddonIndex(PortDirectoryBaseName);
+    if AddonIndex = -1 then
+      Exit; // Unknown directory: neither a port nor an addon
+
     with Add do
     begin
       fName := PortDirectoryBaseName;
@@ -867,6 +1151,10 @@ begin
       SectionName := 'Includes';
     oikIncludeDirectory:
       SectionName := 'IncludeDirectories';
+    oikRecipeInclude:
+      SectionName := 'RecipeIncludes';
+    oikRecipeIncludeDirectory:
+      SectionName := 'RecipeIncludeDirectories';
     else
       SectionName := 'Libraries';
   end;
@@ -1416,7 +1704,16 @@ begin
   BuildFileName := Environment.FileSystem.Kallisti.KallistiPortsDirectory + BUILD_MAKEFILE;
   DownloadFileName := Environment.FileSystem.Kallisti.KallistiPortsDirectory + DOWNLOAD_MAKEFILE;
 
-  Result := FileExists(ConfigFileName) and FileExists(BuildFileName);
+  if IsRecipeRepository then
+    InitializeRecipeOverrides;
+
+  // With recipes, the default configuration (cURL) is right on MinGW-w64/MSYS2
+  // and there is no other file to patch
+  if IsRecipeRepository and (Environment.FoundationKind = efkMinGW64MSYS2) then
+    Exit(FileExists(ConfigFileName));
+
+  Result := FileExists(ConfigFileName)
+    and (FileExists(BuildFileName) or IsRecipeRepository);
   if Result then
   begin
     PatchTextFile(
@@ -1480,10 +1777,21 @@ end;
 function TKallistiPortManager.Install(var OutputBuffer: string): Boolean;
 const
   FAILED_TAG = 'Bailing out.';
+  // "stable" prints "Failed packages: " followed by the packages, if any
+  RECIPE_DONE_TAG = 'Failed packages:';
 
 begin
   Result := False;
-  if Installed then
+  if Installed and IsRecipeRepository then
+  begin
+    // Don't use the "all" target: it changes the version of the ports
+    InitializeEnvironment;
+    OutputBuffer := Environment.ExecuteShellCommand('make stable',
+      Environment.FileSystem.Kallisti.KallistiPortsDirectory);
+    Result := IsInString(RECIPE_DONE_TAG, OutputBuffer)
+      and IsEmpty(Trim(ExtractStr(RECIPE_DONE_TAG, #10, OutputBuffer + #10)));
+  end
+  else if Installed then
   begin
     OutputBuffer := Environment.ExecuteShellCommand(KALLISTI_PORTS_ALL_BUILD, UtilityDirectory);
     Environment.ExecuteShellCommand(KALLISTI_PORTS_ALL_CLEAN, UtilityDirectory);
@@ -1492,8 +1800,18 @@ begin
 end;
 
 function TKallistiPortManager.Uninstall(var OutputBuffer: string): Boolean;
+var
+  KallistiPortsDirectory: TFileName;
+
 begin
-  if Installed then
+  if Installed and IsRecipeRepository then
+  begin
+    // Remove the build directories, then the KallistiOS sysroot
+    KallistiPortsDirectory := Environment.FileSystem.Kallisti.KallistiPortsDirectory;
+    OutputBuffer := Environment.ExecuteShellCommand('make clean', KallistiPortsDirectory);
+    Environment.ExecuteShellCommand(KALLISTI_PORTS_RESET, KallistiPortsDirectory);
+  end
+  else if Installed then
   begin
     OutputBuffer := Environment.ExecuteShellCommand(KALLISTI_PORTS_ALL_UNINSTALL, UtilityDirectory);
     Environment.ExecuteShellCommand(KALLISTI_PORTS_RESET, UtilityDirectory);
