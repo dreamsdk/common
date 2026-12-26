@@ -27,8 +27,6 @@ type
     function UpdateRepository(var BufferOutput: string): TUpdateOperationState;
     function InitializeEnvironment: Boolean;
     function Build(var BufferOutput: string): Boolean;
-    function FixupHitachiNewlib: Boolean; overload;
-    function FixupHitachiNewlib(var BufferOutput: string): Boolean; overload;
     procedure ForceNextRebuild;
     property Built: Boolean read GetBuilt;
     property Installed: Boolean read GetInstalled;
@@ -145,31 +143,6 @@ begin
   // The result is OK if libkallisti is present, addons are optional...
   Result := FileExists(Environment.FileSystem.Kallisti.KallistiLibrary)
     and (not Environment.ShellCommandError);
-end;
-
-function TKallistiManager.FixupHitachiNewlib: Boolean; overload;
-var
-  Dummy: string;
-
-begin
-  Dummy := EmptyStr;
-  Result := FixupHitachiNewlib(Dummy);
-end;
-
-function TKallistiManager.FixupHitachiNewlib(var BufferOutput: string): Boolean; overload;
-const
-  FIXUP_SUPERH_NEWLIB = DREAMSDK_MSYS_INSTALL_HELPERS_DIRECTORY + 'fixup-sh4-newlib';
-  SUCCESS_TAG = 'Done!';
-
-var
-  WorkingDirectory: TFileName;
-  CommandLine: string;
-
-begin
-  WorkingDirectory := Environment.FileSystem.Shell.DreamSDKDirectory;
-  CommandLine := Format('%s --verbose', [FIXUP_SUPERH_NEWLIB]);
-  BufferOutput := Environment.ExecuteShellCommand(CommandLine, WorkingDirectory);
-  Result := IsInString(SUCCESS_TAG, BufferOutput);
 end;
 
 procedure TKallistiManager.ForceNextRebuild;

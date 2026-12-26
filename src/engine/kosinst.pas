@@ -41,7 +41,6 @@ resourcestring
   UpdatingOperation = 'Updating %s repository...';
   KallistiInitializeText = 'Initialize KallistiOS environment...';
   KallistiBuildText = 'Building KallistiOS library...';
-  KallistiFixNewlibText = 'Fixing SuperH Newlib...';
   DreamcastToolInitializeText = 'Initialize Dreamcast Tool environment...';
   DreamcastToolBuildText = 'Building Dreamcast Tool components...';
   DreamcastToolInstallText = 'Installing Dreamcast Tool...';
@@ -522,13 +521,6 @@ var
       begin
         UpdateProgressText(KallistiBuildText);
         SetOperationSuccess(Manager.KallistiOS.Build(TempBuffer));
-      end;
-
-      // Fixing-up SH-4 Newlib
-      if CanContinue then
-      begin
-        UpdateProgressText(KallistiFixNewlibText);
-        SetOperationSuccess(Manager.KallistiOS.FixupHitachiNewlib(TempBuffer));
       end;
     end;
     CombineOutputBuffer(TempBuffer);
