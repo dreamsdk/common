@@ -449,15 +449,34 @@ begin
 end;
 
 function TKallistiPortItem.GetMissingHostTools: TKallistiPortHostTools;
+var
+  i, DependencyIndex: Integer;
+  Dependency: TKallistiPortItem;
+  NeededHostTools: TKallistiPortHostTools;
+
 begin
   Result := [];
+  NeededHostTools := fRequiredHostTools;
+
+  // The dependencies which aren't installed yet will be built with this port
+  for i := 0 to fFullComputedDependenciesNameList.Count - 1 do
+  begin
+    DependencyIndex := fOwner.GetPortIndex(fFullComputedDependenciesNameList[i]);
+    if DependencyIndex <> -1 then
+    begin
+      Dependency := fOwner[DependencyIndex];
+      if not Dependency.Installed then
+        NeededHostTools := NeededHostTools + Dependency.fRequiredHostTools;
+    end;
+  end;
+
   with fOwner.Versions do
   begin
-    if (phtCMake in fRequiredHostTools) and (not CMakeInstalled) then
+    if (phtCMake in NeededHostTools) and (not CMakeInstalled) then
       Include(Result, phtCMake);
-    if (phtRuby in fRequiredHostTools) and (not RubyInstalled) then
+    if (phtRuby in NeededHostTools) and (not RubyInstalled) then
       Include(Result, phtRuby);
-    if (phtPython in fRequiredHostTools) and (not PythonInstalled) then
+    if (phtPython in NeededHostTools) and (not PythonInstalled) then
       Include(Result, phtPython);
   end;
 end;
