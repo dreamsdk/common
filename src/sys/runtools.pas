@@ -27,6 +27,7 @@ function RunShellExecute(Executable: string): Boolean; overload;
 function RunShellExecute(Executable: string; ShowWindow: Boolean): Boolean;
 function RunShellExecute(Executable, CommandLine: string): Boolean; overload;
 function RunShellExecute(Executable, CommandLine: string; ShowWindow: Boolean): Boolean; overload;
+function RunShellExecuteTextEditor(const FileName: TFileName): Boolean;
 function RunSingleCommand(const FullCommandLine: string): Boolean; overload;
 function RunSingleCommand(const FullCommandLine: string;
   var OutputBuffer: string; var ProcessExitCode: Integer): Boolean; overload;
@@ -272,6 +273,40 @@ begin
 
   Result := ShellExecute(0, 'open', PChar(Executable), PChar(CommandLine),
     PChar(ExtractFilePath(Executable)), Flag) > 32;
+{$ENDIF}
+end;
+
+// Open the file with the default text editor (i.e., the one used for .txt files),
+// whatever its extension is: opening a script directly could execute it.
+function RunShellExecuteTextEditor(const FileName: TFileName): Boolean;
+{$IFDEF Windows}
+const
+  TEXT_FILE_CLASS = '.txt';
+
+var
+  SEI: TShellExecuteInfoW;
+  WideFileName,
+  WideDirectory,
+  WideClass: UnicodeString;
+{$ENDIF}
+
+begin
+  Result := False;
+{$IFDEF Windows}
+  WideFileName := UTF8ToUTF16(FileName);
+  WideDirectory := UTF8ToUTF16(ExtractFilePath(FileName));
+  WideClass := TEXT_FILE_CLASS;
+
+  SEI := Default(TShellExecuteInfoW);
+  SEI.cbSize := SizeOf(SEI);
+  SEI.fMask := SEE_MASK_CLASSNAME or SEE_MASK_FLAG_NO_UI;
+  SEI.lpVerb := 'open';
+  SEI.lpFile := PWideChar(WideFileName);
+  SEI.lpDirectory := PWideChar(WideDirectory);
+  SEI.lpClass := PWideChar(WideClass);
+  SEI.nShow := SW_SHOWNORMAL;
+
+  Result := ShellExecuteExW(@SEI);
 {$ENDIF}
 end;
 
