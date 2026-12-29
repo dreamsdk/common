@@ -1364,8 +1364,10 @@ end;
 
 destructor TDreamcastSoftwareDevelopmentSettings.Destroy;
 begin
-  if fWindowsTerminalProfileGuidGenerated then
-   SaveConfiguration;
+  // If DreamSDK was not found, there is no valid location to save the file into
+  if fWindowsTerminalProfileGuidGenerated
+    and (GetBaseEnvironmentFoundationKind <> efkUndefined) then
+     SaveConfiguration;
   fRepositories.Free;
   fDreamcastTool.Free;
   inherited Destroy;

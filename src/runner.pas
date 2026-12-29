@@ -120,8 +120,22 @@ type
   end;
 
 resourcestring
-  MSYSShellNotFound             = 'MinGW/MSYS is not properly installed.';
-  ErrorTitle                    = 'Error';
+  ErrorTitle                    = 'DreamSDK Error';
+  HomeDirectoryNotFound         = 'DreamSDK was not found, so "%s" cannot run.' + sLineBreak +
+    sLineBreak +
+    'The %s environment variable is missing or incorrect.' + sLineBreak +
+    'Current value: "%s"' + sLineBreak +
+    sLineBreak +
+    'If you just installed DreamSDK, please restart the program you are using ' +
+    '(e.g., your IDE or your terminal). If the problem persists, please ' +
+    'reinstall DreamSDK.';
+  ShellNotFound                 = 'DreamSDK is not properly installed, so "%s" cannot run.' + sLineBreak +
+    sLineBreak +
+    'These %s files are required, but at least one of them is missing:' + sLineBreak +
+    '%s' + sLineBreak +
+    '%s' + sLineBreak +
+    sLineBreak +
+    'Please reinstall DreamSDK.';
 
 (* Check if our standard output is a real console (i.e., not redirected) *)
 function IsConsoleOutput: Boolean;
@@ -495,10 +509,38 @@ begin
 end;
 
 function TDreamcastSoftwareDevelopmentKitRunner.CheckHealty: Boolean;
+var
+  ErrorMessage,
+  FoundationName: string;
+
 begin
   Result := Healthy;
-  if not Healthy then
-    MessageBox(0, PChar(MSYSShellNotFound), PChar(ErrorTitle), MB_ICONERROR);
+  if not Result then
+  begin
+    FoundationName := EmptyStr;
+    case GetBaseEnvironmentFoundationKind of
+      efkMinGWMSYS:
+        FoundationName := 'MinGW/MSYS';
+      efkMinGW64MSYS2:
+        FoundationName := 'MSYS2';
+    end;
+
+    if FoundationName = EmptyStr then
+      ErrorMessage := Format(HomeDirectoryNotFound, [
+        GetProgramName,
+        GetBaseEnvironmentVariableName,
+        SysUtils.GetEnvironmentVariable(GetBaseEnvironmentVariableName)
+      ])
+    else
+      ErrorMessage := Format(ShellNotFound, [
+        GetProgramName,
+        FoundationName,
+        fExecutableShell,
+        fExecutableMinTTY
+      ]);
+
+    MessageBox(0, PChar(ErrorMessage), PChar(ErrorTitle), MB_ICONERROR);
+  end;
 end;
 
 end.

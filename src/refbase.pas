@@ -217,9 +217,35 @@ begin
   end;
 end;
 
-procedure RetrieveBaseDirectories;
-{$IFNDEF DISABLE_REFBASE_WARNING}
+{$IFNDEF DISABLE_REFBASE_FAILSAFE}
+(* Search the DreamSDK root directory by going up from the specified directory,
+   e.g., "C:\DreamSDK\opt\toolchains\dc\sh-elf\bin\" gives "C:\DreamSDK". This
+   works on both MinGW/MSYS and MinGW-w64/MSYS2. Empty if not found. *)
+function FindInstallationBaseDirectory(const StartDirectory: TFileName): TFileName;
 var
+  CurrentDirectory,
+  ParentDirectory: TFileName;
+
+begin
+  Result := EmptyStr;
+  ParentDirectory := ExcludeTrailingPathDelimiter(StartDirectory);
+  repeat
+    CurrentDirectory := ParentDirectory;
+    if DetectFoundationKind(CurrentDirectory) <> efkUndefined then
+      Exit(CurrentDirectory);
+    ParentDirectory := ExtractFileDir(CurrentDirectory);
+  until IsEmpty(ParentDirectory) or SameText(ParentDirectory, CurrentDirectory);
+end;
+{$ENDIF}
+
+procedure RetrieveBaseDirectories;
+{$IF NOT DEFINED(DISABLE_REFBASE_WARNING) OR NOT DEFINED(DISABLE_REFBASE_FAILSAFE)}
+var
+{$ENDIF}
+{$IFNDEF DISABLE_REFBASE_FAILSAFE}
+  FailSafeDirectory: TFileName;
+{$ENDIF}
+{$IFNDEF DISABLE_REFBASE_WARNING}
   MsysExceptionMessage,
   MsysExceptionMessageCommandLineInstallationDirectory: string;
 {$ENDIF}
@@ -249,10 +275,15 @@ begin
 {$ENDIF}
 
 {$IFNDEF DISABLE_REFBASE_FAILSAFE}
-      // Fail-safe: this points to the "X:\DreamSDK\" directory
-      if IsEmpty(InstallationBaseDirectory)
-        or (not DirectoryExists(InstallationBaseDirectory)) then
-          InstallationBaseDirectory := Left(MSYS_BASE_DIRECTORY, GetApplicationPath);
+      // Fail-safe: the environment variable is missing or incorrect, so try to
+      // find the "X:\DreamSDK\" directory from the location of this program
+      if DetectFoundationKind(InstallationBaseDirectory) = efkUndefined then
+      begin
+        FailSafeDirectory := FindInstallationBaseDirectory(GetApplicationPath);
+        if (not IsEmpty(FailSafeDirectory))
+          or (not DirectoryExists(InstallationBaseDirectory)) then
+            InstallationBaseDirectory := FailSafeDirectory;
+      end;
 
 {$IFDEF DEBUG}
       DebugLog('  InstallationBaseDirectory fail-safe: ' + InstallationBaseDirectory);
