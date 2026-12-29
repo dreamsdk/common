@@ -27,6 +27,7 @@ type
   TPackageManagerProgressValueEvent = procedure(Sender: TObject; const CurrentValue: Integer;
     const TotalValue: Integer) of object;
   TPackageManagerProgressRecordEvent = procedure(Sender: TObject; const RecordNode: string) of object;
+  TPackageManagerOutputEvent = procedure(Sender: TObject; const Line: string) of object;
   TPackageManagerTerminateEvent = procedure(Sender: TObject;
     const Success: Boolean; const Aborted: Boolean) of object;
 
@@ -52,6 +53,7 @@ type
     fEnableBusyWaitingOnExecution: Boolean;
     fEnableUnpackWindow: Boolean;
     fOffline: TPackageManagerRequestOffline;
+    fOutput: TPackageManagerOutputEvent;
     fPackagePickup: TPackageManagerPackagePickupEvent;
     fProgress: TPackageManagerProgressValueEvent;
     fProgressRecord: TPackageManagerProgressRecordEvent;
@@ -70,6 +72,7 @@ type
     function GetRunning: Boolean;
     procedure HandleOperationPickup(Sender: TObject;
       const SourceFileName, OutputDirectory: TFileName);
+    procedure HandleOutput(Sender: TObject; const Line: string);
     procedure HandleProgress(Sender: TObject; const CurrentValue: Integer;
       const TotalValue: Integer);
     procedure HandleProgressRecord(Sender: TObject; const RecordNode: string);
@@ -113,6 +116,8 @@ type
 
     property OnStart: TNotifyEvent
       read fStart write fStart;
+    property OnOutput: TPackageManagerOutputEvent
+      read fOutput write fOutput;
     property OnPackagePickup: TPackageManagerPackagePickupEvent
       read fPackagePickup write fPackagePickup;
     property OnProgress: TPackageManagerProgressValueEvent
@@ -225,6 +230,12 @@ begin
     fPackagePickup(Self, SourceFileName, OutputDirectory);
 end;
 
+procedure TPackageManager.HandleOutput(Sender: TObject; const Line: string);
+begin
+  if Assigned(fOutput) then
+    fOutput(Self, Line);
+end;
+
 function TPackageManager.GetFileSystem: TDreamcastSoftwareDevelopmentFileSystem;
 begin
   Result := fManager.Environment.FileSystem;
@@ -290,6 +301,7 @@ begin
   with fSevenZipCommander do
   begin
     OnOperationPickup := @HandleOperationPickup;
+    OnOutput := @HandleOutput;
     OnProgress := @HandleProgress;
     OnProgressRecord := @HandleProgressRecord;
     OnTerminate := @HandleTerminate;

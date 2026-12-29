@@ -17,7 +17,8 @@ uses
   RunCmdEx,
   Settings,
   RefBase,
-  PEUtils;
+  PEUtils,
+  InstLog;
 
 const
   DCLOAD_IP_INSTALLATION_DIRECTORY = 'dcload-ip';
@@ -404,7 +405,9 @@ type
   private
     fAutoLoad: Boolean;
     fFoundationKind: TEnvironmentFoundationKind;
+    fLog: TInstallLog;
     fShellCommandError: Boolean;
+    fShellCommandExitCode: Integer; // -1 if unknown (e.g., aborted)
     fShellCommandNewLine: TNewLineEvent;
     fShellCommandRunner: TRunCommandEx;
     fFileSystem: TDreamcastSoftwareDevelopmentFileSystem;
@@ -443,6 +446,9 @@ type
     property FileSystem: TDreamcastSoftwareDevelopmentFileSystem read fFileSystem;
     property FoundationKind: TEnvironmentFoundationKind
       read fFoundationKind;
+    (* Log where the shell commands are written (optional). The owner of the log
+       is the one who assigned it. *)
+    property Log: TInstallLog read fLog write fLog;
     property Settings: TDreamcastSoftwareDevelopmentSettings read fSettings;
     property ShellCommandError: Boolean read fShellCommandError;
     property OnShellCommandNewLine: TNewLineEvent read fShellCommandNewLine
@@ -943,6 +949,9 @@ begin
   ProcessedNewLine := StringReplace(ProcessedNewLine,
     fMsysBaseDirectoryReverse, EmptyStr, [rfReplaceAll]);
 
+  if Assigned(fLog) and (not IsEmpty(ProcessedNewLine)) then
+    fLog.WriteOutput(ProcessedNewLine);
+
   // Send message event
   if Assigned(fShellCommandNewLine) and (not IsEmpty(ProcessedNewLine)) then
     fShellCommandNewLine(Self, ProcessedNewLine);
@@ -991,11 +1000,39 @@ function TDreamcastSoftwareDevelopmentEnvironment.ExecuteShellCommandRunner(
     end;
   end;
 
+  // The exit code of the shell itself isn't the one of the command, so the
+  // DreamSDK profile script writes it in that file (see _EXITCODE)
+  function RetrieveExitCode(const ExitCodeFileName: TFileName): Integer;
+  begin
+    Result := StrToIntDef(LoadFileToString(ExitCodeFileName), -1);
+    KillFile(ExitCodeFileName);
+  end;
+
+  procedure LogCommandResult(const StartTime: QWord);
+  var
+    ExitCodeText: string;
+
+  begin
+    // The process couldn't be started at all (e.g., blocked by an antivirus)
+    if Assigned(fShellCommandRunner.FatalException) then
+      fLog.WriteOutput('fatal: ' + fShellCommandRunner.Executable + ': '
+        + Exception(fShellCommandRunner.FatalException).Message);
+
+    ExitCodeText := 'unknown';
+    if fShellCommandExitCode <> -1 then
+      ExitCodeText := IntToStr(fShellCommandExitCode);
+    fLog.WriteLine(Format('Exit code: %s (%d s)', [ExitCodeText,
+      (GetTickCount64 - StartTime) div 1000]));
+  end;
+
 var
   i: Integer;
+  ExitCodeFileName: TFileName;
+  StartTime: QWord;
 
 begin
   Result := '';
+  fShellCommandExitCode := -1;
   AbortShellCommand;
 
 {$IFDEF DEBUG}
@@ -1005,6 +1042,14 @@ begin
   // Wait for completion if needed
   WaitForThread;
   FreeAndNil(fShellCommandRunner);
+
+  ExitCodeFileName := GetTemporaryFileName;
+  StartTime := GetTickCount64;
+  if Assigned(fLog) then
+  begin
+    fLog.WriteLine('Command: ' + CommandLine);
+    fLog.WriteValue('  Directory', GetCurrentDir);
+  end;
 
   // Start new thread
   fShellCommandRunner := TRunCommandEx.Create(True);
@@ -1023,6 +1068,7 @@ begin
     Environment.Add('_EXTERNAL_COMMAND=' + CommandLine);
     Environment.Add('_WORKING_DIRECTORY=' + SystemToDreamSdkPath(WorkingDirectory));
     Environment.Add('_AUTOMATED_CALL=1');
+    Environment.Add('_EXITCODE=' + SystemToUnixPath(ExitCodeFileName));
 
     OnNewLine := @HandleShellCommandRunnerNewLine;
     OnTerminate := @HandleShellCommandRunnerTerminate;
@@ -1031,6 +1077,10 @@ begin
     WaitFor;
 
     Result := fShellCommandBufferOutput;
+
+    fShellCommandExitCode := RetrieveExitCode(ExitCodeFileName);
+    if Assigned(fLog) then
+      LogCommandResult(StartTime);
 
 {$IFDEF DEBUG}
     if Assigned(fShellCommandRunner) then
@@ -1091,7 +1141,9 @@ constructor TDreamcastSoftwareDevelopmentEnvironment.Create(
   const AutoLoad: Boolean);
 begin
   fAutoLoad := AutoLoad;
+  fLog := nil;
   fShellCommandError := False;
+  fShellCommandExitCode := -1;
   fMsysBaseDirectoryNormal := ExcludeTrailingPathDelimiter(GetMSysBaseDirectory);
   fMsysBaseDirectoryReverse := StringReplace(fMsysBaseDirectoryNormal,
     DirectorySeparator, '/', [rfReplaceAll]);
@@ -1210,7 +1262,10 @@ begin
       TargetDirectoryName
     ]);
     BufferOutput := ExecuteShellCommand(CommandLine, WorkingDirectory);
-    Result := not IsInString(FAIL_TAG, BufferOutput);
+    // The exit code is -1 when unknown. It's needed too, as some failures don't
+    // have the tag (e.g., "git: command not found")
+    Result := (not IsInString(FAIL_TAG, BufferOutput))
+      and (fShellCommandExitCode <= 0);
 
     // "clone -b" only takes a branch or a tag, while "checkout" takes a commit
     // too. The "--" ensures the ref is never taken as a path.
@@ -1218,6 +1273,13 @@ begin
     begin
       Result := RunGit(TargetDirectoryFileName, Format('checkout -q "%s" --',
         [Ref]), CheckoutOutput, False);
+      if Assigned(fLog) then
+      begin
+        fLog.WriteLine(Format('Checkout of "%s": %s', [Ref,
+          BoolToStr(Result, 'done', 'failed')]));
+        if not IsEmpty(CheckoutOutput) then
+          fLog.WriteOutput(CheckoutOutput);
+      end;
       if not Result then
       begin
         BufferOutput := BufferOutput + sLineBreak + CheckoutOutput;

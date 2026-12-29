@@ -25,6 +25,7 @@ uses
   SysUtils,
   DCSDKMgr,
   Environ,
+  InstLog,
   PkgMgr;
 
 resourcestring
@@ -64,6 +65,7 @@ type
   TKallistiInstaller = class(TObject)
   private
     fAborted: Boolean;
+    fLog: TInstallLog;
     fManager: TDreamcastSoftwareDevelopmentKitManager;
     fPackageManager: TPackageManager;
     fOperationSuccess: Boolean;
@@ -73,8 +75,11 @@ type
     fNewLine: TKallistiInstallerTextEvent;
     fProgressText: TKallistiInstallerTextEvent;
     fUnpackTerminate: TKallistiInstallerUnpackTerminateEvent;
+    function GetFailedStep: string;
+    function GetLogFileName: TFileName;
     function GetShellAvailable: Boolean;
     procedure HandlePackageManagerStart(Sender: TObject);
+    procedure HandlePackageManagerOutput(Sender: TObject; const Line: string);
     procedure HandlePackagePickup(Sender: TObject;
       const SourceFileName, OutputDirectory: TFileName);
     procedure HandlePackageManagerProgress(Sender: TObject;
@@ -85,6 +90,12 @@ type
     function TaskSuccess: Boolean;
     function CanContinue: Boolean;
     procedure AddNewLine(const NewLine: string);
+    procedure ExecuteLogCommand(const CommandLine: string);
+    procedure FailStep;
+    procedure InitializeLog;
+    procedure LogRepositoryVersion(
+      Repository: TDreamcastSoftwareDevelopmentRepository);
+    procedure LogShellEnvironment;
     procedure SetOperationSuccess(const Success: Boolean);
     procedure UpdateProgressText(const Text: string);
   public
@@ -96,7 +107,7 @@ type
     procedure Pause;
     procedure Resume;
 
-    (* Run all the steps: Prepare then ProcessKallisti. *)
+    (* Run all the steps: Prepare, ProcessKallisti then Finish. *)
     function Execute: Boolean;
 
     (* Execute the shell once if in post-install mode (as on MinGW64/MSYS2
@@ -107,7 +118,17 @@ type
     (* Install or update KallistiOS, KallistiOS Ports and Dreamcast Tool. *)
     function ProcessKallisti: Boolean;
 
+    (* To be called instead of ProcessKallisti if ShellAvailable is False. *)
+    procedure ReportShellUnavailable;
+
+    (* Write the summary in the log file. *)
+    procedure Finish;
+
     property Aborted: Boolean read fAborted write fAborted;
+    (* First step that failed and log file, in post-install mode only. *)
+    property FailedStep: string read GetFailedStep;
+    property LogFileName: TFileName read GetLogFileName;
+
     property Manager: TDreamcastSoftwareDevelopmentKitManager read fManager;
     property PackageManager: TPackageManager read fPackageManager;
     property Response: TKallistiInstallerResponse read fResponse;
@@ -130,6 +151,8 @@ uses
   TypInfo,
   SysTools,
   FSTools,
+  RefBase,
+  RunCmd,
   InstMode;
 
 { TKallistiInstaller }
@@ -144,6 +167,10 @@ begin
   fResponse := kirNothing;
   fOperationUpdateState := uosUndefined;
 
+  fLog := nil;
+  if IsPostInstallMode then
+    InitializeLog;
+
   // This will be used for installing toolchains/debugger after installing DreamSDK (mainly)
   fPackageManager := TPackageManager.Create(fManager, False);
   with fPackageManager do
@@ -151,6 +178,7 @@ begin
     EnableBusyWaitingOnExecution := True; // Active wait, as we should be on a thread
     Operation := pmrAutoDetectDebuggerToolchain; // Detect if DebuggerProfileKey/ToolchainProfileKey need to be replaced
     OnStart := @HandlePackageManagerStart;
+    OnOutput := @HandlePackageManagerOutput;
     OnPackagePickup := @HandlePackagePickup;
     OnProgress := @HandlePackageManagerProgress;
     OnTerminate := @HandlePackageManagerTerminate;
@@ -160,7 +188,108 @@ end;
 destructor TKallistiInstaller.Destroy;
 begin
   fPackageManager.Free;
+  if Assigned(fLog) then
+  begin
+    Manager.Environment.Log := nil;
+    FreeAndNil(fLog);
+  end;
   inherited Destroy;
+end;
+
+procedure TKallistiInstaller.InitializeLog;
+var
+  VersionFileName: TFileName;
+
+begin
+  fLog := TInstallLog.Create(GetPostInstallLogFileName);
+  Manager.Environment.Log := fLog;
+
+  VersionFileName := Manager.Environment.FileSystem.Shell.DreamSDKDirectory
+    + 'VERSION';
+  with Manager.Environment.Settings.Repositories do
+  begin
+    fLog.WriteHeader;
+    fLog.WriteValue('DreamSDK version', StringReplace(
+      LoadFileToString(VersionFileName), sLineBreak, ', ', [rfReplaceAll]));
+    fLog.WriteValue('Foundation', GetEnumName(TypeInfo(TEnvironmentFoundationKind),
+      Ord(Manager.Environment.FoundationKind)));
+    fLog.WriteValue('KallistiOS', Format('%s [%s]', [KallistiURL, KallistiRef]));
+    fLog.WriteValue('KallistiOS Ports', Format('%s [%s]', [
+      KallistiPortsURL, KallistiPortsRef]));
+    fLog.WriteValue('dcload-serial', Format('%s [%s]', [
+      DreamcastToolSerialURL, DreamcastToolSerialRef]));
+    fLog.WriteValue('dcload-ip', Format('%s [%s]', [
+      DreamcastToolInternetProtocolURL, DreamcastToolInternetProtocolRef]));
+  end;
+end;
+
+(* Run a command only for the log, so nothing is displayed to the user. *)
+procedure TKallistiInstaller.ExecuteLogCommand(const CommandLine: string);
+var
+  SavedNewLineEvent: TNewLineEvent;
+
+begin
+  if Assigned(fLog) and (not Aborted) and ShellAvailable then
+  begin
+    SavedNewLineEvent := Manager.Environment.OnShellCommandNewLine;
+    Manager.Environment.OnShellCommandNewLine := nil;
+    try
+      Manager.Environment.ExecuteShellCommand(CommandLine,
+        Manager.Environment.FileSystem.ToolchainBase);
+    finally
+      Manager.Environment.OnShellCommandNewLine := SavedNewLineEvent;
+    end;
+  end;
+end;
+
+(* PATH and tools as seen by the commands, i.e., in the DreamSDK shell. *)
+procedure TKallistiInstaller.LogShellEnvironment;
+const
+  SHELL_ENVIRONMENT_COMMAND = 'echo "Shell PATH: $PATH"; '
+    + 'for tool in git make gcc '
+    + '/opt/toolchains/dc/sh-elf/bin/sh-elf-gcc '
+    + '/opt/toolchains/dc/arm-eabi/bin/arm-eabi-gcc; do '
+    + 'echo "$tool ($(command -v $tool)): $($tool --version 2>&1 | head -n 1)"; '
+    + 'done';
+
+begin
+  ExecuteLogCommand(SHELL_ENVIRONMENT_COMMAND);
+end;
+
+procedure TKallistiInstaller.LogRepositoryVersion(
+  Repository: TDreamcastSoftwareDevelopmentRepository);
+begin
+  if not Assigned(fLog) then
+    Exit;
+
+  if Repository.Ready then
+    ExecuteLogCommand(Format('git -C "%s" log -1 --format="Commit: %%H (%%cd)%%d"', [
+      SystemToDreamSdkPath(ExcludeTrailingPathDelimiter(Repository.Directory))]))
+  else if Repository.Offline then
+    fLog.WriteLine(Format('Offline repository: "%s" (%s)', [
+      Repository.Directory, Repository.Version]))
+  else
+    fLog.WriteLine(Format('No repository in "%s"', [Repository.Directory]));
+end;
+
+function TKallistiInstaller.GetFailedStep: string;
+begin
+  Result := EmptyStr;
+  if Assigned(fLog) then
+    Result := fLog.FailedStep;
+end;
+
+function TKallistiInstaller.GetLogFileName: TFileName;
+begin
+  Result := EmptyStr;
+  if Assigned(fLog) then
+    Result := fLog.FileName;
+end;
+
+procedure TKallistiInstaller.FailStep;
+begin
+  if Assigned(fLog) and (not Aborted) then
+    fLog.FailStep;
 end;
 
 function TKallistiInstaller.GetShellAvailable: Boolean;
@@ -173,9 +302,19 @@ begin
   UpdateProgressText(ToolchainsUnpackingText);
 end;
 
+procedure TKallistiInstaller.HandlePackageManagerOutput(Sender: TObject;
+  const Line: string);
+begin
+  if Assigned(fLog) then
+    fLog.WriteOutput(Line);
+end;
+
 procedure TKallistiInstaller.HandlePackagePickup(Sender: TObject;
   const SourceFileName, OutputDirectory: TFileName);
 begin
+  if Assigned(fLog) then
+    fLog.WriteLine(Format('Unpacking: "%s" to "%s"', [SourceFileName,
+      OutputDirectory]));
   AddNewLine(Format(ToolchainsUnpackingPickupText, [
     ExtractFileName(SourceFileName)
   ]));
@@ -210,6 +349,8 @@ begin
 
     // Updating success status of the whole process
     fOperationSuccess := fOperationSuccess and Success;
+    if (not Success) and (not Aborted) then
+      FailStep;
 
     if Assigned(fUnpackTerminate) then
       fUnpackTerminate(Self, Success, Aborted);
@@ -239,10 +380,14 @@ end;
 procedure TKallistiInstaller.SetOperationSuccess(const Success: Boolean);
 begin
   fOperationSuccess := TaskSuccess and Success;
+  if not Success then
+    FailStep;
 end;
 
 procedure TKallistiInstaller.UpdateProgressText(const Text: string);
 begin
+  if Assigned(fLog) then
+    fLog.BeginStep(Text);
   if Assigned(fProgressText) then
     fProgressText(Self, Text);
 end;
@@ -277,26 +422,58 @@ begin
   LogContext := LogMessageEnter({$I %FILE%}, {$I %CURRENTROUTINE%}, ClassName);
   try
 
-    Prepare;
+    try
+      Prepare;
 
-    if ShellAvailable then
-      ProcessKallisti
-    else
-    begin
-      // This should never happens...
-      fOperationSuccess := False;
-      fOperationResultOutput := Format(InstallationProblem, [
-        Manager.Environment.Settings.InstallPath,
-        Manager.Environment.Settings.FileName
-      ]);
-      UpdateProgressText(fOperationResultOutput);
+      if ShellAvailable then
+        ProcessKallisti
+      else
+        ReportShellUnavailable;
+    except
+      on E: Exception do
+      begin
+        fOperationSuccess := False;
+        if Assigned(fLog) then
+          fLog.AddErrorLine(Format('%s: %s', [E.ClassName, E.Message]));
+        FailStep;
+        Finish;
+        raise;
+      end;
     end;
+    Finish;
 
     Result := TaskSuccess;
 
   finally
     LogMessageExit(LogContext);
   end;
+end;
+
+procedure TKallistiInstaller.ReportShellUnavailable;
+var
+  ShellExecutable: TFileName;
+
+begin
+  // This should never happens...
+  fOperationSuccess := False;
+  fOperationResultOutput := Format(InstallationProblem, [
+    Manager.Environment.Settings.InstallPath,
+    Manager.Environment.Settings.FileName
+  ]);
+  if Assigned(fLog) then
+  begin
+    ShellExecutable := Manager.Environment.FileSystem.Shell.ShellExecutable;
+    fLog.AddErrorLine(Format('Shell not found: "%s"', [ShellExecutable]));
+  end;
+  FailStep;
+  if Assigned(fProgressText) then
+    fProgressText(Self, fOperationResultOutput);
+end;
+
+procedure TKallistiInstaller.Finish;
+begin
+  if Assigned(fLog) then
+    fLog.WriteSummary(TaskSuccess, Aborted);
 end;
 
 procedure TKallistiInstaller.Prepare;
@@ -312,6 +489,8 @@ begin
   // Process Unpacking Toolchains (if required)
   // This is usually used while installing DreamSDK only.
   fPackageManager.Execute;
+
+  LogShellEnvironment;
 end;
 
 function TKallistiInstaller.ProcessKallisti: Boolean;
@@ -381,6 +560,15 @@ var
         end;
         RenameBackupResult := RenameFileOrDirectoryAsBackup(WorkDirectory);
         IsSuccess := (RenameBackupResult = rfdbSuccess);
+        // The clone will fail as the directory still exists, e.g., if one of
+        // its files is opened in another program
+        if Assigned(fLog) and (not IsSuccess)
+          and (RenameBackupResult <> rfdbFileNotFound) then
+            fLog.WriteLine(Format('Unable to rename the existing directory: "%s" (%s)', [
+              WorkDirectory,
+              GetEnumName(TypeInfo(TRenameFileOrDirectoryAsBackupResult),
+                Ord(RenameBackupResult))
+            ]));
         LogMessage(LogSubContext, Format('PostInstall Mode, renaming directory [IsSuccess: "%s", Reason: "%s"]: "%s"', [
           BoolToStr(IsSuccess, True),
           GetEnumName(TypeInfo(TRenameFileOrDirectoryAsBackupResult), Ord(RenameBackupResult)),
@@ -422,6 +610,18 @@ var
           SetOperationSuccess(UpdateState <> uosUpdateFailed);
         end;
         CombineOutputBuffer(TempBuffer);
+
+        case RepositoryKind of
+          rkKallisti:
+            LogRepositoryVersion(Manager.KallistiOS.Repository);
+          rkKallistiPorts:
+            LogRepositoryVersion(Manager.KallistiPorts.Repository);
+          rkDreamcastTool:
+            begin
+              LogRepositoryVersion(Manager.DreamcastTool.RepositorySerial);
+              LogRepositoryVersion(Manager.DreamcastTool.RepositoryInternetProtocol);
+            end;
+        end;
       end;
 
       LogMessage(LogSubContext, Format('RepositoryKind: "%s", ' +

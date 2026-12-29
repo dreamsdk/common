@@ -15,6 +15,7 @@ type
   TSevenZipProgressValueEvent = procedure(Sender: TObject; const CurrentValue: Integer;
     const TotalValue: Integer) of object;
   TSevenZipProgressRecordEvent = procedure(Sender: TObject; const RecordNode: string) of object;
+  TSevenZipOutputEvent = procedure(Sender: TObject; const Line: string) of object;
   TSevenZipTerminateEvent = procedure(Sender: TObject; const Success: Boolean) of object;
 
   { TSevenZipCommanderOperationItem }
@@ -49,6 +50,7 @@ type
   TSevenZipCommander = class(TObject)
   private
     fOperationPickup: TSevenZipOperationPickupEvent;
+    fOutput: TSevenZipOutputEvent;
     fProgressRecord: TSevenZipProgressRecordEvent;
     fSevenZipProcess: TRunCommand;
     fCurrentTaskIndex: Integer;
@@ -63,6 +65,7 @@ type
     function GetOperationTerminated: Boolean;
     procedure HandleNewLine(Sender: TObject; NewLine: string);
     procedure HandleTerminate(Sender: TObject);
+    procedure SendOutput(const Line: string);
     procedure SendProgressEvent(const Value: Integer);
     procedure SendProgressRecord(RecordNode: string);
   protected
@@ -85,6 +88,8 @@ type
 
     property OnOperationPickup: TSevenZipOperationPickupEvent
       read fOperationPickup write fOperationPickup;
+    (* Output lines (e.g., errors), except the progress ones, then the exit code *)
+    property OnOutput: TSevenZipOutputEvent read fOutput write fOutput;
     property OnProgress: TSevenZipProgressValueEvent read fProgress write fProgress;
     property OnProgressRecord: TSevenZipProgressRecordEvent
       read fProgressRecord write fProgressRecord;
@@ -214,7 +219,9 @@ begin
     CurrentFile := ExtractCurrentFile;
     SendProgressEvent(Value);
     SendProgressRecord(CurrentFile);
-  end;
+  end
+  else
+    SendOutput(NewLine);
 end;
 
 function TSevenZipCommander.GetCurrentOperation: TSevenZipCommanderOperationItem;
@@ -245,6 +252,7 @@ begin
 {$ENDIF}
 
   SendProgressEvent(PERCENT_MAX_VALUE);
+  SendOutput(Format('Exit code: %d', [fSevenZipProcess.ExitCode]));
 
   TaskSuccess := (fSevenZipProcess.ExitCode = 0);
   fOperationSuccess := fOperationSuccess and TaskSuccess;
@@ -260,6 +268,12 @@ begin
     fCurrentTaskIndex := -1;
     fTerminate(Self, fOperationSuccess);
   end;
+end;
+
+procedure TSevenZipCommander.SendOutput(const Line: string);
+begin
+  if Assigned(fOutput) and (not IsEmpty(Trim(Line))) then
+    fOutput(Self, Line);
 end;
 
 procedure TSevenZipCommander.SendProgressEvent(const Value: Integer);
